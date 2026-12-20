@@ -1,5 +1,6 @@
 from django.contrib.auth import login, logout
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.models import AnonymousUser
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -46,6 +47,14 @@ def me(request):
 @login_required
 def export(request):
     member = request.user
+    experiences = list(member.experiences.prefetch_related("phenomena").select_related("practice"))
+    resonances = list(member.resonances.all())
+    referenced_ids = {e.in_response_to_id for e in experiences if e.in_response_to_id is not None}
+    referenced_ids.update(r.experience_id for r in resonances)
+    public_stories = {
+        story.pk: {"title": story.title, "url": story.get_absolute_url()}
+        for story in Experience.objects.visible_to(AnonymousUser()).filter(pk__in=referenced_ids)
+    }
     data = {
         "name": member.username,
         "joined": member.date_joined,
@@ -58,8 +67,40 @@ def export(request):
                 "phenomena": [str(p) for p in e.phenomena.all()],
                 "visibility": e.visibility,
                 "created_at": e.created_at,
+                **(
+                    {"in_response_to": public_stories[e.in_response_to_id]}
+                    if e.in_response_to_id in public_stories
+                    else {}
+                ),
             }
-            for e in member.experiences.prefetch_related("phenomena").select_related("practice")
+            for e in experiences
+        ],
+        "ideas": [
+            {"title": idea.title, "body": idea.body, "created_at": idea.created_at}
+            for idea in member.ideas.order_by("-created_at", "-pk")
+        ],
+        "comments": [
+            {
+                "body": comment.body,
+                "idea_url": comment.idea.get_absolute_url(),
+                "created_at": comment.created_at,
+            }
+            for comment in member.idea_comments.select_related("idea")
+        ],
+        "resonances": [
+            {
+                "created_at": resonance.created_at,
+                **(
+                    {"experience": public_stories[resonance.experience_id]}
+                    if resonance.experience_id in public_stories
+                    else {}
+                ),
+            }
+            for resonance in resonances
+        ],
+        "votes": [
+            {"idea_url": vote.idea.get_absolute_url(), "created_at": vote.created_at}
+            for vote in member.votes.select_related("idea").order_by("-created_at", "-pk")
         ],
     }
     response = JsonResponse(data, json_dumps_params={"indent": 2})

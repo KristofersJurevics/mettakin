@@ -11,6 +11,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from experiences.models import Experience, Phenomenon, Practice, Resonance
+from ideas.models import Comment, Idea, Vote
 
 from .models import Member
 
@@ -95,6 +96,70 @@ class MemberTests(TestCase):
         self.client.force_login(self.member)
         data = json.loads(self.client.get(reverse("export")).content)
         self.assertEqual(data["experiences"][0]["title"], "Test export")
+
+    def test_export_includes_member_activity_with_only_public_story_references(self):
+        other = Member.objects.create_user("test-other")
+        other.give_consent()
+        public = Experience.objects.create(
+            author=other, title="Test public title", body="Test public body", visibility="public"
+        )
+        private = Experience.objects.create(
+            author=other,
+            title="Test private title",
+            body="Test private body",
+            visibility="community",
+        )
+        for story in (public, private):
+            Experience.objects.create(
+                author=self.member,
+                title=f"Test response {story.visibility}",
+                body="Test response body",
+                visibility="community",
+                in_response_to=story,
+            )
+            Resonance.objects.create(member=self.member, experience=story)
+        own_idea = Idea.objects.create(
+            author=self.member, title="Test own idea", body="Test idea body"
+        )
+        other_idea = Idea.objects.create(
+            author=other, title="Test other idea", body="Test excluded idea body"
+        )
+        Comment.objects.create(author=self.member, idea=other_idea, body="Test own comment")
+        Comment.objects.create(author=other, idea=own_idea, body="Test excluded comment")
+        Vote.objects.create(member=self.member, idea=other_idea)
+        Vote.objects.create(member=other, idea=own_idea)
+
+        self.client.force_login(self.member)
+        response = self.client.get(reverse("export"))
+        data = response.json()
+        self.assertEqual([idea["title"] for idea in data["ideas"]], ["Test own idea"])
+        self.assertEqual([comment["body"] for comment in data["comments"]], ["Test own comment"])
+        self.assertEqual(
+            [vote["idea_url"] for vote in data["votes"]], [other_idea.get_absolute_url()]
+        )
+        public_story = {"title": public.title, "url": public.get_absolute_url()}
+        answers = {entry["title"]: entry for entry in data["experiences"]}
+        self.assertEqual(answers["Test response public"]["in_response_to"], public_story)
+        self.assertNotIn("in_response_to", answers["Test response community"])
+        self.assertCountEqual(
+            [set(entry) for entry in data["resonances"]],
+            [{"created_at"}, {"created_at", "experience"}],
+        )
+        self.assertEqual(
+            [entry["experience"] for entry in data["resonances"] if "experience" in entry],
+            [public_story],
+        )
+        for excluded in (
+            public.body,
+            private.title,
+            private.body,
+            private.get_absolute_url(),
+            other_idea.title,
+            other_idea.body,
+            own_idea.get_absolute_url(),
+            "Test excluded comment",
+        ):
+            self.assertNotContains(response, excluded)
 
     def test_delete_removes_member_and_their_experiences(self):
         Experience.objects.create(
